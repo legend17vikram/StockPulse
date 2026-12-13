@@ -1,5 +1,6 @@
 from django.http import JsonResponse
 from django.shortcuts import render, HttpResponse, redirect
+from django.db import transaction
 from .models import users, Transaction
 from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
@@ -44,6 +45,9 @@ def user_login(request):
         if user.check_password(pword):
             is_correct_password = True
         elif user.password == pword:
+            # Upgrade legacy plaintext password to a secure hash on login
+            user.set_password(pword)
+            user.save()
             is_correct_password = True
 
         if is_correct_password:
@@ -91,9 +95,9 @@ def createuser(request):
                 firstname=fname,
                 lastname=lname,
                 email=mail,
-                password=pword,
                 watchlist={"symbol": ["SONY", "MSFT", "META", "GOOG", "AAPL"]}
             )
+            adduser.set_password(pword)
             adduser.save()
             return redirect("login")
     else:
@@ -210,72 +214,91 @@ def removewatchlist(request, symbol):
     return redirect("dashboard")
 
 def updatestocks(request):
+    if not request.user.is_authenticated:
+        return render(request, "login/login.html")
+
     if request.method == "POST":
-        quantity = int(request.POST.get("quantity-input") or 0)
-        name = request.POST.get("symbolname")
-        currentprice_raw = request.POST.get("currentprice")
-        
-        if currentprice_raw:
+        try:
+            quantity = int(request.POST.get("quantity-input") or 0)
+        except (TypeError, ValueError):
+            quantity = 0
+
+        name = (request.POST.get("symbolname") or "").strip().upper()
+        if quantity <= 0 or not name:
+            return render(request, "main/error.html")
+
+        # Always prefer authoritative server-side price to prevent frontend tampering
+        currentprice = 0.0
+        from app1.apis import fetch_yahoo_quotes
+        quotes = fetch_yahoo_quotes(name)
+        if quotes and len(quotes) > 0:
             try:
-                currentprice = float(currentprice_raw)
-            except ValueError:
-                currentprice = 0.0
-        else:
-            currentprice = 0.0
-
-        if currentprice <= 0.0 and name:
-            from app1.apis import fetch_yahoo_quotes
-            quotes = fetch_yahoo_quotes(name)
-            if quotes and len(quotes) > 0:
                 currentprice = float(quotes[0].get("price", 0.0))
+            except (TypeError, ValueError):
+                currentprice = 0.0
 
-        user = request.user
-        normalize_watchlist(user)
+        # Fallback to submitted price only if external quote APIs are unavailable
+        if currentprice <= 0.0:
+            currentprice_raw = request.POST.get("currentprice")
+            if currentprice_raw:
+                try:
+                    currentprice = float(currentprice_raw)
+                except ValueError:
+                    currentprice = 0.0
 
-        if "buy" in request.POST:
-            if quantity == 0 or currentprice * quantity > user.balance:
-                return render(request, "main/error.html")
+        if currentprice <= 0.0:
+            return render(request, "main/error.html")
 
-            # Add to watchlist automatically
-            watchlist_symbols = user.watchlist.get("symbol", [])
-            if name not in watchlist_symbols:
-                watchlist_symbols.append(name)
-                user.watchlist["symbol"] = watchlist_symbols
+        with transaction.atomic():
+            user = users.objects.select_for_update().get(pk=request.user.pk)
+            normalize_watchlist(user)
 
-            if name in user.stockbuy:
-                previousprice = user.stockbuy[name]["quantity"] * user.stockbuy[name]["boughtat"]
-                currentshareprice = quantity * currentprice
-                totalquantity = user.stockbuy[name]["quantity"] + quantity
-                averageprice = (previousprice + currentshareprice) / totalquantity
-                user.stockbuy[name] = {
-                    "quantity": totalquantity,
-                    "boughtat": currentprice,
-                    "averageprice": averageprice,
-                    "purchaseat": "date"
-                }
-            else:
-                user.stockbuy[name] = {
-                    "quantity": quantity,
-                    "boughtat": currentprice,
-                    "averageprice": currentprice,
-                    "purchaseat": "date"
-                }
-            user.balance -= quantity * currentprice
-            user.save()
-
-            # Record Transaction History
-            Transaction.objects.create(
-                user=user,
-                symbol=name,
-                action='BUY',
-                quantity=quantity,
-                price=currentprice
-            )
-
-        if "sell" in request.POST:
-            if name in user.stockbuy:
-                if quantity > user.stockbuy[name]["quantity"]:
+            if "buy" in request.POST:
+                if currentprice * quantity > user.balance:
                     return render(request, "main/error.html")
+
+                # Add to watchlist automatically
+                watchlist_symbols = user.watchlist.get("symbol", [])
+                if name not in watchlist_symbols:
+                    watchlist_symbols.append(name)
+                    user.watchlist["symbol"] = watchlist_symbols
+
+                if name in user.stockbuy:
+                    old_qty = user.stockbuy[name]["quantity"]
+                    old_avg = user.stockbuy[name].get("averageprice", user.stockbuy[name]["boughtat"])
+                    previousprice = old_qty * old_avg
+                    currentshareprice = quantity * currentprice
+                    totalquantity = old_qty + quantity
+                    averageprice = (previousprice + currentshareprice) / totalquantity
+                    user.stockbuy[name] = {
+                        "quantity": totalquantity,
+                        "boughtat": currentprice,
+                        "averageprice": averageprice,
+                        "purchaseat": "date"
+                    }
+                else:
+                    user.stockbuy[name] = {
+                        "quantity": quantity,
+                        "boughtat": currentprice,
+                        "averageprice": currentprice,
+                        "purchaseat": "date"
+                    }
+                user.balance -= quantity * currentprice
+                user.save()
+
+                # Record Transaction History
+                Transaction.objects.create(
+                    user=user,
+                    symbol=name,
+                    action='BUY',
+                    quantity=quantity,
+                    price=currentprice
+                )
+
+            elif "sell" in request.POST:
+                if name not in user.stockbuy or quantity > user.stockbuy[name]["quantity"]:
+                    return render(request, "main/error.html")
+
                 if user.stockbuy[name]["quantity"] == quantity:
                     user.stockbuy.pop(name)
                 else:

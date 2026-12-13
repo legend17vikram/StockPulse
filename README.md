@@ -36,8 +36,39 @@ The engine aggregates user asset metrics dynamically using live-polled prices:
 ---
 
 ## Technical Stack
-- **Backend Framework**: Django 4.x / Python
-- **Database**: SQLite 3 (default for local deployment)
-- **Frontend / UI**: Flowbite, Tailwind CSS (Vanilla CSS & JS integrations)
+- **Backend Framework**: Django 5.0 / Python 3.11
+- **Database**: PostgreSQL (Production) / SQLite 3 (Local Development)
+- **Frontend / UI**: HTML5, CSS3, Tailwind CSS & Flowbite, Vanilla JavaScript (ES6+)
 - **Interactive Visualizations**: ApexCharts (Area & Donut chart integrations)
-- **Data APIs**: Yahoo Finance Web Query, Finnhub API Python SDK
+- **Data APIs**: Yahoo Finance API (Primary) with Finnhub API Fallback
+
+---
+
+## Live Demo
+- **Deployed App (Render):** https://stockpulse-bzzm.onrender.com/
+
+---
+
+## Project Structure
+```text
+StockPulse/
+├── app1/                 # Core application (models, views, APIs, URLs, tests, migrations)
+├── demostocks/           # Django project settings & root URL configuration
+├── static/               # Static JS & media assets
+├── templates/            # Django HTML templates (login & dashboard views)
+├── images/               # Project screenshots/assets
+├── manage.py             # Django CLI entry point
+├── requirements.txt      # Python dependencies
+├── build.sh              # Render build script
+└── Procfile              # Gunicorn process configuration
+```
+
+---
+
+## Local Setup
+```bash
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py runserver
+```
+Then open `http://127.0.0.1:8000/` in your browser.

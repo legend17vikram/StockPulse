@@ -224,7 +224,12 @@
 <script>
     function addwatchlist(){
         var watchquery = "{{query}}";
-        fetch(`/api/addtowatchlist/${watchquery}`)
+        fetch(`/api/addtowatchlist/${watchquery}`, {
+            method: 'POST',
+            headers: {
+                'X-CSRFToken': '{{ csrf_token }}'
+            }
+        })
             .then(response => {
                 if(!response.ok) throw new Error("Network response was not ok");
                 return response.json();

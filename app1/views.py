@@ -1,10 +1,13 @@
+import math
 from django.http import JsonResponse
 from django.shortcuts import render, HttpResponse, redirect
-from django.db import transaction
+from django.db import transaction, IntegrityError
+from django.core.exceptions import ValidationError
 from .models import users, Transaction
-from django.contrib.auth.hashers import make_password
-from django.contrib.auth.models import User
-from django.contrib.auth import authenticate, login as auth_login, logout as auth_logout
+from django.contrib.auth import authenticate, login as auth_login, logout as auth_logout, update_session_auth_hash
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.decorators import login_required
+from django.views.decorators.http import require_POST
 import requests as req
 from .mdate import today
 from django.core.paginator import Paginator
@@ -38,24 +41,16 @@ def user_login(request):
             data = {"isusername": "visible", "ispasswordcorrect": "hidden"}
             return render(request, "login/login.html", data)
 
-        # Check password correctness:
-        # 1. First attempt to check using Django's standard hashing verification (e.g. for terminal superusers)
-        # 2. Fallback to direct plaintext string comparison (e.g. for frontend registered users)
-        is_correct_password = False
-        if user.check_password(pword):
-            is_correct_password = True
-        elif user.password == pword:
-            # Upgrade legacy plaintext password to a secure hash on login
-            user.set_password(pword)
-            user.save()
-            is_correct_password = True
+        # Authenticate strictly with hashed password and active-user check
+        if not user.is_active:
+            data = {"isusername": "visible", "ispasswordcorrect": "hidden"}
+            return render(request, "login/login.html", data)
 
-        if is_correct_password:
-            # Successfully authenticated, log the user in and redirect to dashboard
-            auth_login(request, user)
+        authed_user = authenticate(request, username=uname, password=pword)
+        if authed_user is not None:
+            auth_login(request, authed_user)
             return redirect("dashboard")
         else:
-            # Password mismatch
             data = {"isusername": "hidden", "ispasswordcorrect": "visible"}
             return render(request, "login/login.html", data)
 
@@ -64,32 +59,30 @@ def user_login(request):
 
 def createuser(request):
     if request.method == "POST":
-        uname = request.POST.get("username")
-        fname = request.POST.get("first_name")
-        lname = request.POST.get("last_name")
-        mail = request.POST.get("email")
-        pword = request.POST.get("password")
+        uname = (request.POST.get("username") or "").strip()
+        fname = (request.POST.get("first_name") or "").strip()
+        lname = (request.POST.get("last_name") or "").strip()
+        mail = (request.POST.get("email") or "").strip()
+        pword = request.POST.get("password") or ""
 
-        def checkusername(text):
-            return users.objects.filter(username=text).count()
+        if not uname or not mail or not pword:
+            data = {"isusername": "hidden", "isemail": "hidden"}
+            return render(request, "login/signup.html", data)
 
-        def checkemail(text):
-            return users.objects.filter(email=text).count()
+        ucount = users.objects.filter(username=uname).count()
+        ecount = users.objects.filter(email=mail).count()
 
-        ucount = checkusername(uname)
-        ecount = checkemail(mail)
-
-        if ucount == 1 and ecount == 1:
+        if ucount >= 1 and ecount >= 1:
             data = {"isusername": "visible", "isemail": "visible"}
             return render(request, "login/signup.html", data)
-        if ucount == 1:
+        if ucount >= 1:
             data = {"isusername": "visible", "isemail": "hidden"}
             return render(request, "login/signup.html", data)
-        elif ecount == 1:
+        if ecount >= 1:
             data = {"isusername": "hidden", "isemail": "visible"}
             return render(request, "login/signup.html", data)
 
-        if ucount == 0 and ecount == 0:
+        try:
             adduser = users(
                 username=uname,
                 firstname=fname,
@@ -97,34 +90,44 @@ def createuser(request):
                 email=mail,
                 watchlist={"symbol": ["SONY", "MSFT", "META", "GOOG", "AAPL"]}
             )
+            validate_password(pword, user=adduser)
             adduser.set_password(pword)
             adduser.save()
             return redirect("login")
+        except ValidationError as ve:
+            data = {"isusername": "hidden", "isemail": "hidden", "password_errors": ve.messages}
+            return render(request, "login/signup.html", data)
+        except IntegrityError:
+            data = {"isusername": "visible", "isemail": "visible"}
+            return render(request, "login/signup.html", data)
     else:
         return redirect("login")
 
+@require_POST
 def logout(request):
     auth_logout(request)
-    return HttpResponse("Logout!!")
+    return redirect("login")
 
 def user_a(request):
     if request.user.is_authenticated:
         user = request.user
         normalize_watchlist(user)
-        stockname = user.stockbuy.keys()
+        stockbuy = user.stockbuy if isinstance(user.stockbuy, dict) else {}
+        stockname = stockbuy.keys()
         stock = []
         price = []
         for i in stockname:
             stock.append(i)
-            price.append(user.stockbuy[i]["boughtat"] * user.stockbuy[i]["quantity"])
-        watchlistsymbols = ",".join(user.watchlist["symbol"])
+            avg_price = stockbuy[i].get("averageprice", stockbuy[i].get("boughtat", 0.0))
+            price.append(round(avg_price * stockbuy[i].get("quantity", 0), 2))
+        watchlistsymbols = ",".join(user.watchlist.get("symbol", []))
         data = {
             "username": user.username,
             "name": user.firstname,
             "email": user.email,
             "totalbalance": round(user.balance, 2),
             "watchlist": watchlistsymbols,
-            "stocklist": user.watchlist["symbol"],
+            "stocklist": user.watchlist.get("symbol", []),
             "stock": list(stockname),
             "price": price,
             "start": today() - 457199,
@@ -176,8 +179,29 @@ def stockdetails(request, query):
                     break
                 store[i.capitalize()] = meta_data[i]
         except Exception as e:
-            print(f"Error fetching stock details for {query}: {e}")
-            return redirect("errorpage")
+            print(f"Error fetching stock details from Yahoo for {query}: {e}")
+            # Fallback to Finnhub company profile & quote
+            try:
+                from app1.apis import get_finnhub_client
+                client = get_finnhub_client()
+                if not client:
+                    raise ValueError("Finnhub client unavailable")
+                profile = client.company_profile2(symbol=query.upper())
+                quote = client.quote(query.upper())
+                if not profile and not quote.get("c"):
+                    raise ValueError("Empty Finnhub fallback data")
+                previousclose = quote.get("pc", 0.0)
+                if profile:
+                    store["Symbol"] = profile.get("ticker", query.upper())
+                    store["Currency"] = profile.get("currency", "USD")
+                    store["ExchangeName"] = profile.get("exchange", "US")
+                    store["LongName"] = profile.get("name", query.upper())
+                else:
+                    store["Symbol"] = query.upper()
+                    store["Currency"] = "USD"
+            except Exception as fe:
+                print(f"Finnhub fallback failed for stockdetails {query}: {fe}")
+                return redirect("errorpage")
 
         user = request.user
         normalize_watchlist(user)
@@ -201,141 +225,141 @@ def stockdetails(request, query):
     else:
         return redirect("login")
 
+@login_required
+@require_POST
 def removewatchlist(request, symbol):
-    user = request.user
-    normalize_watchlist(user)
-    watchlist_symbols = user.watchlist.get("symbol", [])
+    symbol = (symbol or "").strip().upper()
+    with transaction.atomic():
+        user = users.objects.select_for_update().get(pk=request.user.pk)
+        normalize_watchlist(user)
+        watchlist_symbols = user.watchlist.get("symbol", [])
 
-    if len(watchlist_symbols) > 1 and symbol in watchlist_symbols:
-        watchlist_symbols.remove(symbol)
-        user.watchlist["symbol"] = watchlist_symbols
-        user.save()
+        if len(watchlist_symbols) > 1 and symbol in watchlist_symbols:
+            watchlist_symbols.remove(symbol)
+            user.watchlist["symbol"] = watchlist_symbols
+            user.save()
 
     return redirect("dashboard")
 
+@login_required
+@require_POST
 def updatestocks(request):
-    if not request.user.is_authenticated:
-        return render(request, "login/login.html")
+    try:
+        quantity = int(request.POST.get("quantity-input") or 0)
+    except (TypeError, ValueError):
+        quantity = 0
 
-    if request.method == "POST":
-        try:
-            quantity = int(request.POST.get("quantity-input") or 0)
-        except (TypeError, ValueError):
-            quantity = 0
+    name = (request.POST.get("symbolname") or "").strip().upper()
+    is_buy = "buy" in request.POST
+    is_sell = "sell" in request.POST
 
-        name = (request.POST.get("symbolname") or "").strip().upper()
-        if quantity <= 0 or not name:
-            return render(request, "main/error.html")
+    # Require positive quantity, valid symbol, and exactly one action (BUY or SELL)
+    if quantity <= 0 or not name or (is_buy == is_sell):
+        return render(request, "main/error.html")
 
-        # Always prefer authoritative server-side price to prevent frontend tampering
+    # Never accept frontend-submitted prices; require authoritative server-side quote
+    from app1.apis import fetch_yahoo_quotes
+    quotes = fetch_yahoo_quotes(name)
+    matched_quote = next(
+        (q for q in (quotes or []) if (q.get("symbol") or "").upper() == name),
+        None
+    )
+    if not matched_quote:
+        return render(request, "main/error.html")
+
+    # Verify supported currency (virtual cash balance is in USD)
+    if (matched_quote.get("currency") or "USD").upper() != "USD":
+        return render(request, "main/error.html")
+
+    try:
+        currentprice = float(matched_quote.get("price", 0.0))
+    except (TypeError, ValueError):
         currentprice = 0.0
-        from app1.apis import fetch_yahoo_quotes
-        quotes = fetch_yahoo_quotes(name)
-        if quotes and len(quotes) > 0:
-            try:
-                currentprice = float(quotes[0].get("price", 0.0))
-            except (TypeError, ValueError):
-                currentprice = 0.0
 
-        # Fallback to submitted price only if external quote APIs are unavailable
-        if currentprice <= 0.0:
-            currentprice_raw = request.POST.get("currentprice")
-            if currentprice_raw:
-                try:
-                    currentprice = float(currentprice_raw)
-                except ValueError:
-                    currentprice = 0.0
+    if not math.isfinite(currentprice) or currentprice <= 0.0:
+        return render(request, "main/error.html")
 
-        if currentprice <= 0.0:
-            return render(request, "main/error.html")
+    with transaction.atomic():
+        user = users.objects.select_for_update().get(pk=request.user.pk)
+        normalize_watchlist(user)
 
-        with transaction.atomic():
-            user = users.objects.select_for_update().get(pk=request.user.pk)
-            normalize_watchlist(user)
+        if is_buy:
+            if currentprice * quantity > user.balance:
+                return render(request, "main/error.html")
 
-            if "buy" in request.POST:
-                if currentprice * quantity > user.balance:
-                    return render(request, "main/error.html")
+            # Add to watchlist automatically
+            watchlist_symbols = user.watchlist.get("symbol", [])
+            if name not in watchlist_symbols:
+                watchlist_symbols.append(name)
+                user.watchlist["symbol"] = watchlist_symbols
 
-                # Add to watchlist automatically
-                watchlist_symbols = user.watchlist.get("symbol", [])
-                if name not in watchlist_symbols:
-                    watchlist_symbols.append(name)
-                    user.watchlist["symbol"] = watchlist_symbols
+            if name in user.stockbuy:
+                old_qty = user.stockbuy[name]["quantity"]
+                old_avg = user.stockbuy[name].get("averageprice", user.stockbuy[name]["boughtat"])
+                previousprice = old_qty * old_avg
+                currentshareprice = quantity * currentprice
+                totalquantity = old_qty + quantity
+                averageprice = (previousprice + currentshareprice) / totalquantity
+                user.stockbuy[name] = {
+                    "quantity": totalquantity,
+                    "boughtat": currentprice,
+                    "averageprice": averageprice,
+                    "purchaseat": "date"
+                }
+            else:
+                user.stockbuy[name] = {
+                    "quantity": quantity,
+                    "boughtat": currentprice,
+                    "averageprice": currentprice,
+                    "purchaseat": "date"
+                }
+            user.balance -= quantity * currentprice
+            user.save()
 
-                if name in user.stockbuy:
-                    old_qty = user.stockbuy[name]["quantity"]
-                    old_avg = user.stockbuy[name].get("averageprice", user.stockbuy[name]["boughtat"])
-                    previousprice = old_qty * old_avg
-                    currentshareprice = quantity * currentprice
-                    totalquantity = old_qty + quantity
-                    averageprice = (previousprice + currentshareprice) / totalquantity
-                    user.stockbuy[name] = {
-                        "quantity": totalquantity,
-                        "boughtat": currentprice,
-                        "averageprice": averageprice,
-                        "purchaseat": "date"
-                    }
-                else:
-                    user.stockbuy[name] = {
-                        "quantity": quantity,
-                        "boughtat": currentprice,
-                        "averageprice": currentprice,
-                        "purchaseat": "date"
-                    }
-                user.balance -= quantity * currentprice
-                user.save()
+            # Record Transaction History
+            Transaction.objects.create(
+                user=user,
+                symbol=name,
+                action='BUY',
+                quantity=quantity,
+                price=currentprice
+            )
 
-                # Record Transaction History
-                Transaction.objects.create(
-                    user=user,
-                    symbol=name,
-                    action='BUY',
-                    quantity=quantity,
-                    price=currentprice
-                )
+        elif is_sell:
+            if name not in user.stockbuy or quantity > user.stockbuy[name]["quantity"]:
+                return render(request, "main/error.html")
 
-            elif "sell" in request.POST:
-                if name not in user.stockbuy or quantity > user.stockbuy[name]["quantity"]:
-                    return render(request, "main/error.html")
+            if user.stockbuy[name]["quantity"] == quantity:
+                user.stockbuy.pop(name)
+            else:
+                user.stockbuy[name]["quantity"] -= quantity
+            user.balance += quantity * currentprice
+            user.save()
 
-                if user.stockbuy[name]["quantity"] == quantity:
-                    user.stockbuy.pop(name)
-                else:
-                    user.stockbuy[name]["quantity"] -= quantity
-                user.balance += quantity * currentprice
-                user.save()
+            # Record Transaction History
+            Transaction.objects.create(
+                user=user,
+                symbol=name,
+                action='SELL',
+                quantity=quantity,
+                price=currentprice
+            )
 
-                # Record Transaction History
-                Transaction.objects.create(
-                    user=user,
-                    symbol=name,
-                    action='SELL',
-                    quantity=quantity,
-                    price=currentprice
-                )
-
-        return redirect("dashboard")
-    else:
-        return render(request, "login/login.html")
+    return redirect("dashboard")
 
 def user_portfolio(request):
     if request.user.is_authenticated:
         user = request.user
-        stockname = user.stockbuy.keys()
+        normalize_watchlist(user)
+        stockbuy = user.stockbuy if isinstance(user.stockbuy, dict) else {}
+        stockname = stockbuy.keys()
         stock = []
         price = []
         for i in stockname:
             stock.append(i)
-            price.append(user.stockbuy[i]["boughtat"] * user.stockbuy[i]["quantity"])
-        watchlistsymbols = ",".join(user.watchlist["symbol"])
-        
-        print("--- USER PORTFOLIO DIAGNOSTIC LOG ---")
-        print("User:", user.username)
-        print("Stocks List:", stock)
-        print("Prices List:", price)
-        print("Start timestamp:", today() - 457199)
-        print("End timestamp:", today())
+            avg_price = stockbuy[i].get("averageprice", stockbuy[i].get("boughtat", 0.0))
+            price.append(round(avg_price * stockbuy[i].get("quantity", 0), 2))
+        watchlistsymbols = ",".join(user.watchlist.get("symbol", []))
         
         data = {
             "username": user.username,
@@ -349,7 +373,6 @@ def user_portfolio(request):
             "end": today(),
             "currentlyholding": "hidden",
             "marketstatusclass" : "hidden",
-
         }
         return render(request, "main/portfolio.html", data)
     else:
@@ -358,13 +381,16 @@ def user_portfolio(request):
 def errorpage(request):
     if request.user.is_authenticated:
         user = request.user
-        stockname = user.stockbuy.keys()
+        normalize_watchlist(user)
+        stockbuy = user.stockbuy if isinstance(user.stockbuy, dict) else {}
+        stockname = stockbuy.keys()
         stock = []
         price = []
         for i in stockname:
             stock.append(i)
-            price.append(user.stockbuy[i]["boughtat"] * user.stockbuy[i]["quantity"])
-        watchlistsymbols = ",".join(user.watchlist["symbol"])
+            avg_price = stockbuy[i].get("averageprice", stockbuy[i].get("boughtat", 0.0))
+            price.append(round(avg_price * stockbuy[i].get("quantity", 0), 2))
+        watchlistsymbols = ",".join(user.watchlist.get("symbol", []))
         data = {
             "username": user.username,
             "name": user.firstname,
@@ -378,36 +404,39 @@ def errorpage(request):
     else:
         return redirect("login")
 
+@login_required
 def settings(request):
-    if request.user.is_authenticated:
-        data = user_a(request)
-        data["currentcheck"] = "hidden"
-        data["matchcheck"] = "hidden"
-        data["title"] = "Settings"
-        if request.method == "POST":
-            currentPass = request.POST.get("currentpassword")
-            newpass = request.POST.get("newpassword")
-            repeatpass = request.POST.get("repeat-password")
-            user = request.user
-            if user.password == currentPass:
-                if newpass == repeatpass:
+    data = user_a(request)
+    data["currentcheck"] = "hidden"
+    data["matchcheck"] = "hidden"
+    data["title"] = "Settings"
+    if request.method == "POST":
+        currentPass = request.POST.get("currentpassword") or ""
+        newpass = request.POST.get("newpassword") or ""
+        repeatpass = request.POST.get("repeat-password") or ""
+        user = request.user
+
+        # Verify strictly using hashed check_password
+        if user.check_password(currentPass):
+            if newpass and newpass == repeatpass:
+                try:
+                    validate_password(newpass, user=user)
                     data["matchcheck"] = "hidden"
-                    user.password = newpass
+                    user.set_password(newpass)
                     user.save()
-                else:
+                    update_session_auth_hash(request, user)
+                except ValidationError as ve:
                     data["matchcheck"] = "visible"
+                    data["password_errors"] = ve.messages
             else:
-                data["currentcheck"] = "visible"
+                data["matchcheck"] = "visible"
+        else:
+            data["currentcheck"] = "visible"
     return render(request, "main/settings.html", data)
 
-from django.http import JsonResponse
-from django.contrib.auth.decorators import login_required
-
-from django.http import JsonResponse
-
-from django.http import JsonResponse
-
 def user_data_api(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
     try:
         user = request.user
         
@@ -426,12 +455,14 @@ def user_data_api(request):
         })
 
     except Exception as e:
-        print(f"\n❌ ERROR: {e}\n")
-        return JsonResponse({"error": str(e)}, status=500)
+        print(f"ERROR in user_data_api: {e}")
+        return JsonResponse({"error": "Internal server error"}, status=500)
 
+@login_required
+@require_POST
 def reset_db_view(request):
-    if request.user.is_authenticated:
-        user = request.user
+    with transaction.atomic():
+        user = users.objects.select_for_update().get(pk=request.user.pk)
         user.balance = 100000.0
         user.stockbuy = {}
         user.stocksold = {}
@@ -439,27 +470,10 @@ def reset_db_view(request):
         
         # Clear transaction logs for this user to start fresh
         Transaction.objects.filter(user=user).delete()
-        return HttpResponse(f"SUCCESS: Profile reset for user '{user.username}'. Balance restored to $100,000.00 and holdings cleared. <a href='/dashboard'>Go back to Dashboard</a>")
-    else:
-        return redirect("login")
+    return HttpResponse(f"SUCCESS: Profile reset for user '{user.username}'. Balance restored to $100,000.00 and holdings cleared. <a href='/dashboard'>Go back to Dashboard</a>")
 
 def make_admin_view(request):
-    # Check if 'admin' user already exists, or create a new one
-    uname = "admin"
-    email = "admin@example.com"
-    pword = "adminpassword123"
-    
-    user, created = users.objects.get_or_create(username=uname)
-    user.email = email
-    user.firstname = "Admin"
-    user.lastname = "User"
-    user.set_password(pword)
-    user.is_superuser = True
-    user.is_staff = True
-    user.watchlist = {"symbol": ["SONY", "MSFT", "META", "GOOG", "AAPL"]}
-    user.save()
-    
-    return HttpResponse(f"SUCCESS: Superuser '{uname}' created/updated with password '{pword}'. Go to <a href='/admin/'>/admin/</a> and log in!")
+    return HttpResponse("Forbidden: Public admin creation endpoint is disabled.", status=403)
 
 def transaction_history(request):
     if request.user.is_authenticated:

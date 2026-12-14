@@ -165,25 +165,33 @@
                     averagePriceCell.className = 'px-6 py-4 text-slate-200';
                     averagePriceCell.textContent = '$' + parseFloat(stock.averageprice).toFixed(2);
 
-                    // Current Price
+                    // Current Price & Percent Change
                     const currentPriceCell = document.createElement('td');
-                    currentPriceCell.className = 'px-6 py-4 text-slate-200';
-                    currentPriceCell.textContent = '$' + parseFloat(stock.currentprice).toFixed(2);
-
-                    // Percent Change
-                    const diff = ((parseFloat(stock.currentprice) - parseFloat(stock.averageprice)) / parseFloat(stock.averageprice)) * 100;
                     const percentChangeCell = document.createElement('td');
                     percentChangeCell.className = 'px-6 py-4 font-semibold';
-                    
-                    if (diff > 0) {
-                        percentChangeCell.className += ' text-emerald-400';
-                        percentChangeCell.innerHTML = `<i class="fa-solid fa-arrow-trend-up me-1"></i>${diff.toFixed(2)}%`;
-                    } else if (diff < 0) {
-                        percentChangeCell.className += ' text-rose-500';
-                        percentChangeCell.innerHTML = `<i class="fa-solid fa-arrow-trend-down me-1"></i>${diff.toFixed(2)}%`;
-                    } else {
+
+                    if (stock.price_available === false || stock.currentprice === null || stock.currentprice === undefined) {
+                        currentPriceCell.className = 'px-6 py-4 text-slate-400 italic';
+                        currentPriceCell.textContent = 'Unavailable';
                         percentChangeCell.className += ' text-slate-400';
-                        percentChangeCell.textContent = '0.00%';
+                        percentChangeCell.textContent = 'N/A';
+                    } else {
+                        currentPriceCell.className = 'px-6 py-4 text-slate-200';
+                        currentPriceCell.textContent = '$' + parseFloat(stock.currentprice).toFixed(2);
+
+                        const avgPrice = parseFloat(stock.averageprice);
+                        const diff = avgPrice > 0 ? ((parseFloat(stock.currentprice) - avgPrice) / avgPrice) * 100 : 0;
+
+                        if (diff > 0) {
+                            percentChangeCell.className += ' text-emerald-400';
+                            percentChangeCell.innerHTML = `<i class="fa-solid fa-arrow-trend-up me-1"></i>${diff.toFixed(2)}%`;
+                        } else if (diff < 0) {
+                            percentChangeCell.className += ' text-rose-500';
+                            percentChangeCell.innerHTML = `<i class="fa-solid fa-arrow-trend-down me-1"></i>${diff.toFixed(2)}%`;
+                        } else {
+                            percentChangeCell.className += ' text-slate-400';
+                            percentChangeCell.textContent = '0.00%';
+                        }
                     }
 
                     // Edit Action

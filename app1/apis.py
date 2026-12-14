@@ -1,25 +1,25 @@
-#import matplotlib.pyplot as plt
-#import numpy as np
-
+import os
+import math
 import time
-import traceback
 import requests
-import urllib3
+import finnhub
 from datetime import datetime
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+from json import JSONDecodeError
+from django.db import transaction
 from django.http import JsonResponse, HttpResponse
+from django.views.decorators.http import require_GET, require_POST
 from .models import users
 from .mdate import getdate, today
 
-from json import dumps, JSONDecodeError
 
-import requests
-from django.http import JsonResponse
-from django.views.decorators.http import require_GET
-from django.views.decorators.csrf import csrf_exempt
+def get_finnhub_client():
+    """Return an initialized Finnhub client if FINNHUB_API_KEY is configured."""
+    api_key = os.environ.get("FINNHUB_API_KEY", "").strip()
+    if not api_key or api_key == "your_finnhub_api_key_here":
+        return None
+    return finnhub.Client(api_key=api_key)
 
-@csrf_exempt
+
 @require_GET
 def search(request, query):
     url = f"https://query2.finance.yahoo.com/v1/finance/search?q={query.replace(' ', '%20')}"
@@ -28,15 +28,35 @@ def search(request, query):
     }
 
     try:
-        response = requests.get(url, headers=headers, timeout=2, verify=False)  # ⏱ Increased timeout to 2
+        response = requests.get(url, headers=headers, timeout=3)
         response.raise_for_status()
         data = response.json()
+        stocks = data.get("quotes", [])
+        if stocks:
+            return JsonResponse({"stocks": stocks})
     except (requests.RequestException, ValueError, JSONDecodeError) as e:
         print(f"Search API exception: {e}")
-        return JsonResponse({"stocks": []})  # Fallback for failed request
 
-    stocks = data.get("quotes", [])
-    return JsonResponse({"stocks": stocks})
+    # Fallback to Finnhub symbol lookup
+    client = get_finnhub_client()
+    if client:
+        try:
+            lookup = client.symbol_lookup(query)
+            results = lookup.get("result", [])
+            stocks = [
+                {
+                    "symbol": item.get("symbol"),
+                    "shortname": item.get("description", ""),
+                    "exchange": item.get("type", ""),
+                }
+                for item in results
+                if item.get("symbol")
+            ]
+            return JsonResponse({"stocks": stocks})
+        except Exception as fe:
+            print(f"Finnhub search fallback failed: {fe}")
+
+    return JsonResponse({"stocks": []})
 
 # Cache storage
 _yahoo_cookie = None
@@ -52,82 +72,115 @@ def get_yahoo_cookie_and_crumb():
     if _yahoo_cookie and _yahoo_crumb and (current_time - _cache_timestamp) < CACHE_EXPIRY_SECONDS:
         return _yahoo_cookie, _yahoo_crumb
 
-    # Step 1: Get cookie
-    response_step1 = requests.get("https://fc.yahoo.com", verify=False, timeout=2)
-    cookie = response_step1.headers.get('Set-Cookie')
+    try:
+        # Step 1: Get cookie
+        response_step1 = requests.get("https://fc.yahoo.com", timeout=3)
+        cookie = response_step1.headers.get('Set-Cookie')
+        if not cookie:
+            return None, None
 
-    # Step 2: Get crumb using that cookie
-    headers_step2 = {
-        "User-Agent": "Mozilla/5.0 (iPad; CPU OS 12_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
-        "Cookie": cookie
-    }
-    response_step2 = requests.get("https://query2.finance.yahoo.com/v1/test/getcrumb", headers=headers_step2, verify=False, timeout=2)
-    crumb = response_step2.text.strip()
+        # Step 2: Get crumb using that cookie
+        headers_step2 = {
+            "User-Agent": "Mozilla/5.0 (iPad; CPU OS 12_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+            "Cookie": cookie
+        }
+        response_step2 = requests.get("https://query2.finance.yahoo.com/v1/test/getcrumb", headers=headers_step2, timeout=3)
+        response_step2.raise_for_status()
+        crumb = response_step2.text.strip()
+        if not crumb:
+            return None, None
 
-    # Cache it
-    _yahoo_cookie = cookie
-    _yahoo_crumb = crumb
-    _cache_timestamp = current_time
+        # Cache it
+        _yahoo_cookie = cookie
+        _yahoo_crumb = crumb
+        _cache_timestamp = current_time
 
-    return cookie, crumb
+        return cookie, crumb
+    except requests.RequestException as e:
+        print(f"Yahoo cookie/crumb fetch failed: {e}")
+        return None, None
 
 
 def fetch_yahoo_quotes(symbols):
+    if not symbols:
+        return []
+
+    results = []
     cookie, crumb = get_yahoo_cookie_and_crumb()
-    url = (
-        f"https://query1.finance.yahoo.com/v7/finance/quote"
-        f"?symbols={symbols}&fields=currency,regularMarketPrice,"
-        f"regularMarketChangePercent,marketState&crumb={crumb}&formatted=false"
-    )
+    if cookie and crumb:
+        url = (
+            f"https://query1.finance.yahoo.com/v7/finance/quote"
+            f"?symbols={symbols}&fields=currency,regularMarketPrice,"
+            f"regularMarketChangePercent,marketState&crumb={crumb}&formatted=false"
+        )
+        headers = {
+            "User-Agent": "Mozilla/5.0 (iPad; CPU OS 12_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+            "Cookie": cookie
+        }
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (iPad; CPU OS 12_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
-        "Cookie": cookie
-    }
-
-    try:
-        response = requests.get(url, headers=headers, timeout=5, verify=False)
-        response.raise_for_status()
-        data = response.json()
-        results = data.get("quoteResponse", {}).get("result", [])
-    except (requests.RequestException, ValueError, JSONDecodeError) as e:
-        print(f"Yahoo fetch exception: {e}")
-        results = []
+        try:
+            response = requests.get(url, headers=headers, timeout=5)
+            response.raise_for_status()
+            data = response.json()
+            results = data.get("quoteResponse", {}).get("result", [])
+        except (requests.RequestException, ValueError, JSONDecodeError) as e:
+            print(f"Yahoo fetch exception: {e}")
+            results = []
 
     stocks = []
+    found_symbols = set()
     for item in results:
-        stocks.append({
-            "symbol": item.get("symbol"),
-            "price": round(item.get("regularMarketPrice", 0), 2),
-            "change_percent": round(item.get("regularMarketChangePercent", 0), 5),
-            "market_state": item.get("marketState"),
-        })
-
-    # Fallback to Finnhub if Yahoo Finance fails or returns empty lists
-    if not stocks and symbols:
-        print(f"[INFO] Yahoo Finance returned no quotes for symbols {symbols}. Falling back to Finnhub.")
-        import os
-        import finnhub
-        finnhub_api_key = os.environ.get("FINNHUB_API_KEY")
-        if not finnhub_api_key or finnhub_api_key == "your_finnhub_api_key_here":
-            finnhub_api_key = "d1of599r01qjadrjodh0d1of599r01qjadrjodhg"
-        client = finnhub.Client(api_key=finnhub_api_key)
-        
-        for symbol in symbols.split(","):
-            if not symbol:
-                continue
+        sym = item.get("symbol")
+        price_raw = item.get("regularMarketPrice")
+        if sym and price_raw is not None:
             try:
-                quote = client.quote(symbol.upper())
-                current_price = quote.get("c", 0.0)
-                if current_price > 0.0:
-                    stocks.append({
-                        "symbol": symbol.upper(),
-                        "price": round(current_price, 2),
-                        "change_percent": round(quote.get("dp", 0.0), 5),
-                        "market_state": "REGULAR",
-                    })
-            except Exception as fe:
-                print(f"[ERROR] Finnhub fallback failed for {symbol}: {fe}")
+                price_val = float(price_raw)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(price_val) or price_val <= 0.0:
+                continue
+            change_raw = item.get("regularMarketChangePercent") or 0.0
+            try:
+                change_val = float(change_raw)
+                if not math.isfinite(change_val):
+                    change_val = 0.0
+            except (TypeError, ValueError):
+                change_val = 0.0
+            found_symbols.add(sym.upper())
+            stocks.append({
+                "symbol": sym.upper(),
+                "price": round(price_val, 2),
+                "change_percent": round(change_val, 5),
+                "market_state": item.get("marketState") or "REGULAR",
+                "currency": (item.get("currency") or "USD").upper(),
+            })
+
+    # Fallback to Finnhub for any requested symbols missing from Yahoo response
+    requested_symbols = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    missing_symbols = [s for s in requested_symbols if s not in found_symbols]
+
+    if missing_symbols:
+        client = get_finnhub_client()
+        if client:
+            for symbol in missing_symbols:
+                try:
+                    quote = client.quote(symbol)
+                    current_price = float(quote.get("c") or 0.0)
+                    if not math.isfinite(current_price) or current_price <= 0.0:
+                        current_price = float(quote.get("pc") or 0.0)
+                    if math.isfinite(current_price) and current_price > 0.0:
+                        dp_val = float(quote.get("dp") or 0.0)
+                        if not math.isfinite(dp_val):
+                            dp_val = 0.0
+                        stocks.append({
+                            "symbol": symbol,
+                            "price": round(current_price, 2),
+                            "change_percent": round(dp_val, 5),
+                            "market_state": "REGULAR",
+                            "currency": "USD",
+                        })
+                except Exception as fe:
+                    print(f"[ERROR] Finnhub fallback failed for {symbol}: {fe}")
 
     return stocks
 
@@ -154,7 +207,7 @@ def fetchdetails(request, query):
     }
     store = {}
     try:
-        response = requests.get(url, headers=headers, timeout=5, verify=False)
+        response = requests.get(url, headers=headers, timeout=5)
         response.raise_for_status()
         data = response.json()
         
@@ -183,7 +236,7 @@ def graphdata(request, query, start, end):
     }
 
     try:
-        response = requests.get(url, headers=headers, timeout=5, verify=False)
+        response = requests.get(url, headers=headers, timeout=5)
         response.raise_for_status()
         data = response.json()
 
@@ -198,7 +251,7 @@ def graphdata(request, query, start, end):
             or not data["chart"]["result"][0]["indicators"]["quote"]
             or "close" not in data["chart"]["result"][0]["indicators"]["quote"][0]
         ):
-            return JsonResponse({"error": "Incomplete data received from Yahoo Finance API."}, status=500)
+            raise ValueError("Incomplete data received from Yahoo Finance API.")
 
         timestamps = data["chart"]["result"][0]["timestamp"]
         closes = data["chart"]["result"][0]["indicators"]["quote"][0]["close"]
@@ -218,8 +271,27 @@ def graphdata(request, query, start, end):
         return JsonResponse(store)
 
     except Exception as e:
-        print(f"graphdata view exception: {e}")
-        return JsonResponse({"error": "Could not fetch or process data"}, status=500)
+        print(f"graphdata Yahoo exception: {e}")
+
+    # Fallback to Finnhub candles
+    client = get_finnhub_client()
+    if client:
+        try:
+            candles = client.stock_candles(query.upper(), "5", int(start), int(end))
+            if candles.get("s") == "ok" and candles.get("t") and candles.get("c"):
+                store = {"date": [], "close": [], "currency": "USD"}
+                for ts, close_val in zip(candles["t"], candles["c"]):
+                    try:
+                        store["date"].append(getdate(ts))
+                        store["close"].append(round(float(close_val), 2))
+                    except (TypeError, ValueError):
+                        continue
+                if store["date"]:
+                    return JsonResponse(store)
+        except Exception as fe:
+            print(f"graphdata Finnhub fallback failed: {fe}")
+
+    return JsonResponse({"error": "Could not fetch or process data"}, status=500)
 
 def portfolio(request):
     try:
@@ -257,16 +329,25 @@ def portfolio(request):
         store = []
         for symbol in symbols:
             user_stock = stocks[symbol]
-            # Handle missing keys or invalid structures safely
-            market = market_data.get(symbol, [symbol, 0.0, 0.0, "", ""])
-            
+            avg_price = user_stock.get("averageprice", user_stock.get("boughtat", 0.0))
+            market = market_data.get(symbol.upper())
+            price_available = (
+                market is not None
+                and isinstance(market[1], (int, float))
+                and math.isfinite(market[1])
+                and market[1] > 0.0
+            )
+            current_price = market[1] if price_available else None
+            percent_change = market[2] if price_available else None
+
             store.append({
                 "symbol": symbol,
                 "quantity": user_stock.get("quantity", 0),
                 "boughtat": user_stock.get("boughtat", 0.0),
-                "averageprice": user_stock.get("averageprice", 0.0),
-                "currentprice": market[1],
-                "percentchange": market[2]
+                "averageprice": avg_price,
+                "currentprice": current_price,
+                "percentchange": percent_change,
+                "price_available": price_available,
             })
 
         return JsonResponse(store, safe=False)
@@ -275,32 +356,34 @@ def portfolio(request):
         print(f"portfolio view error: {e}")
         # Return fallback valid JsonResponse instead of crashing
         fallback = []
-        if 'user' in locals() and user.is_authenticated and hasattr(user, 'stockbuy'):
+        if 'user' in locals() and user.is_authenticated and isinstance(getattr(user, 'stockbuy', None), dict):
             for symbol in list(user.stockbuy.keys()):
                 user_stock = user.stockbuy[symbol]
+                avg_price = user_stock.get("averageprice", user_stock.get("boughtat", 0.0))
                 fallback.append({
                     "symbol": symbol,
                     "quantity": user_stock.get("quantity", 0),
                     "boughtat": user_stock.get("boughtat", 0.0),
-                    "averageprice": user_stock.get("averageprice", 0.0),
-                    "currentprice": user_stock.get("boughtat", 0.0),
-                    "percentchange": 0.0
+                    "averageprice": avg_price,
+                    "currentprice": None,
+                    "percentchange": None,
+                    "price_available": False,
                 })
         return JsonResponse(fallback, safe=False)
 
 def portfoliochart(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
     user = request.user
-    stocks = user.stockbuy
+    stocks = user.stockbuy if isinstance(user.stockbuy, dict) else {}
     price = []
     name = list(stocks.keys())
     for i in name:
-        price.append(user.stockbuy[i]["boughtat"] * user.stockbuy[i]["quantity"])
+        avg_price = stocks[i].get("averageprice", stocks[i].get("boughtat", 0.0))
+        price.append(round(avg_price * stocks[i].get("quantity", 0), 2))
 
     store = {"name": name, "price": price}
     return JsonResponse(store)
-
-from django.http import HttpResponse
-import requests
 
 def income(request):
     try:
@@ -308,7 +391,7 @@ def income(request):
         if not user.is_authenticated:
             return HttpResponse(0)
             
-        stocks = user.stockbuy  # Example: { 'AAPL': {'averageprice': 150, 'quantity': 5}, ... }
+        stocks = user.stockbuy if isinstance(user.stockbuy, dict) else {}
         symbols = list(stocks.keys())
 
         if not symbols:
@@ -316,7 +399,6 @@ def income(request):
 
         # Prepare the symbol string
         stocks_query = ",".join(symbols)
-        print("Fetching data for symbols locally in income():", stocks_query)
 
         # Call local python function directly to prevent loopback deadlocks
         try:
@@ -325,18 +407,17 @@ def income(request):
             print(f"Error fetching quotes locally in income(): {e}")
             stocks_data = []
 
-        symbol_price_map = {stock["symbol"]: stock["price"] for stock in stocks_data if "symbol" in stock}
-        print("Current prices:", symbol_price_map)
+        symbol_price_map = {stock["symbol"].upper(): stock["price"] for stock in stocks_data if "symbol" in stock}
 
         total_income = 0.0
         for symbol in symbols:
-            if symbol not in symbol_price_map:
-                print(f"[WARNING] Missing data for symbol: {symbol}")
+            sym_upper = symbol.upper()
+            if sym_upper not in symbol_price_map:
                 continue
 
-            avg_price = stocks[symbol].get("averageprice", 0.0)
+            avg_price = stocks[symbol].get("averageprice", stocks[symbol].get("boughtat", 0.0))
             quantity = stocks[symbol].get("quantity", 0)
-            current_price = symbol_price_map[symbol]
+            current_price = symbol_price_map[sym_upper]
 
             income_val = (current_price - avg_price) * quantity  # Unrounded
             total_income += income_val
@@ -348,51 +429,47 @@ def income(request):
         return HttpResponse(0)
 
 def holdings(request, query):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
     logedInUser = request.user
-    stocks = logedInUser.stockbuy.keys()
-    if query in list(stocks):
-        quantity = logedInUser.stockbuy[query]["quantity"]
+    stockbuy = logedInUser.stockbuy if isinstance(logedInUser.stockbuy, dict) else {}
+    symbol = (query or "").strip().upper()
+    if symbol in stockbuy:
+        quantity = stockbuy[symbol].get("quantity", 0)
         return JsonResponse({"quantity": quantity})
     else:
         return JsonResponse({"quantity": 0})
 
+@require_POST
 def addtoWatchlist(request, query):
-    logedInUser = request.user
-    watchlist = logedInUser.watchlist
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+    symbol = (query or "").strip().upper()
+    if not symbol:
+        return JsonResponse({"error": "Invalid symbol"}, status=400)
 
-    if "symbol" not in watchlist:
-        watchlist["symbol"] = []
+    with transaction.atomic():
+        logedInUser = users.objects.select_for_update().get(pk=request.user.pk)
+        watchlist = logedInUser.watchlist
+        if not isinstance(watchlist, dict) or "symbol" not in watchlist:
+            watchlist = {"symbol": list(watchlist) if isinstance(watchlist, list) else []}
 
-    print("Watchlist before:", watchlist)
-    print("Query:", query)
-
-    if query in watchlist["symbol"]:
-        print("Already Exists")
-        return JsonResponse({"response": "Already Exists"})
-    else:
-        watchlist["symbol"].append(query)
-        logedInUser.watchlist = watchlist
-        logedInUser.save()
-        return JsonResponse({"response": f"Added {query}"})
-    
-import requests
-from django.http import JsonResponse
-
-import os
-import finnhub
-from django.http import JsonResponse
-
-# Initialize Finnhub client once (loads API key from environment variable, with fallback)
-finnhub_api_key = os.environ.get("FINNHUB_API_KEY")
-if not finnhub_api_key or finnhub_api_key == "your_finnhub_api_key_here":
-    finnhub_api_key = "d1of599r01qjadrjodh0d1of599r01qjadrjodhg"
-finnhub_client = finnhub.Client(api_key=finnhub_api_key)
+        if symbol in watchlist["symbol"]:
+            return JsonResponse({"response": "Already Exists"})
+        else:
+            watchlist["symbol"].append(symbol)
+            logedInUser.watchlist = watchlist
+            logedInUser.save()
+            return JsonResponse({"response": f"Added {symbol}"})
 
 def fetch_market_status(request, symbol):
     try:
+        client = get_finnhub_client()
+        if not client:
+            raise ValueError("Finnhub API key not configured")
+
         # 1. Search symbols
-        search_results = finnhub_client.symbol_lookup(symbol)
-        print( "\n\n\n\n\n Search API response:", search_results , "\n\n\n" )  # Debug print
+        search_results = client.symbol_lookup(symbol)
         results = search_results.get("result", [])
         if not results:
             raise ValueError("No data found for symbol")
@@ -407,15 +484,13 @@ def fetch_market_status(request, symbol):
             matched = results[0]
 
         # 2. Get detailed profile for the matched symbol
-        profile = finnhub_client.company_profile2(symbol=matched["symbol"])
-        print("Company Profile API response:", profile)  # Debug print
-        exchange_code = profile.get("exchange")
-        if not exchange_code:
-            raise ValueError("No exchange info found for symbol")
+        profile = client.company_profile2(symbol=matched["symbol"])
+        exchange_code = profile.get("exchange") or "US"
+        country = (profile.get("country") or "").upper()
+        status_exchange = "US" if (country == "US" or any(k in exchange_code.upper() for k in ("NASDAQ", "NYSE", "AMEX", "US"))) else exchange_code
 
         # 3. Get market status for this exchange
-        status = finnhub_client.market_status(exchange=exchange_code)
-        print("Market Status API response:", status)  # Debug print
+        status = client.market_status(exchange=status_exchange)
 
         return JsonResponse({
             "symbol": symbol,
@@ -434,8 +509,7 @@ def fetch_market_status(request, symbol):
         })
     
 def userbalance(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
     user = request.user
-
-    print ( "\n\n\n\n" , user.stockbuy , "\n\n\n\n" ) ; 
-
-    return JsonResponse({'balance': user.balance  , 'stockbuy' : user.stockbuy }) ; 
+    return JsonResponse({'balance': user.balance, 'stockbuy': user.stockbuy}) 
